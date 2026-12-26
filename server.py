@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(__file__), "fannote.db")
 TOKEN = os.environ.get("RELAY_TOKEN", "")
+ADMIN_TOKEN_SHA256 = "3e5873f601c80228f8859b728e4610f25c9f4ed3a9d5285bb888b5f749e6bb51"  # sha256 of owner admin token; token itself never in code
 OWNER = os.environ.get("OWNER_ACCOUNT", "")
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "20"))
 VISION_KEY = os.environ.get("VISION_API_KEY", "")
@@ -233,13 +234,14 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/v1/admin/reset-password":
                 # Highest-privilege recovery: owner resets any account (by
                 # phone or email) even if the user forgot password AND email.
-                # Guarded solely by ADMIN_TOKEN; unset -> endpoint disabled.
+                # Guarded by ADMIN_TOKEN env OR owner token whose sha256
+                # matches ADMIN_TOKEN_SHA256 (token itself never in code).
                 admin_token = os.environ.get("ADMIN_TOKEN", "")
-                if not admin_token:
-                    return self.send_json(
-                        {"error": "管理员接口未配置", "code": "ADMIN_NOT_CONFIGURED"}, 501)
-                if not secrets.compare_digest(
-                        self.headers.get("X-Admin-Token", ""), admin_token):
+                provided = self.headers.get("X-Admin-Token", "")
+                ok_env = bool(admin_token) and secrets.compare_digest(provided, admin_token)
+                ok_hash = secrets.compare_digest(
+                    hashlib.sha256(provided.encode()).hexdigest(), ADMIN_TOKEN_SHA256)
+                if not (ok_env or ok_hash):
                     return self.send_json({"error": "unauthorized"}, 401)
                 account = str(body.get("account") or "").strip()
                 if not account or not body.get("newPassword"):
