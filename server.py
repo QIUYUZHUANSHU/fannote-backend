@@ -119,6 +119,8 @@ def init():
     CREATE TABLE IF NOT EXISTS users(phone TEXT PRIMARY KEY, pw TEXT, token TEXT,
       partner TEXT, wechat_openid TEXT, nickname TEXT, avatar TEXT, email TEXT,
       reset_code_hash TEXT, reset_expires INT, reset_sent INT);
+    CREATE TABLE IF NOT EXISTS comments(id TEXT PRIMARY KEY, record_id TEXT,
+      record_owner TEXT, author TEXT, text TEXT, tag TEXT, time INT);
     CREATE TABLE IF NOT EXISTS review_queue(id TEXT PRIMARY KEY, record_id TEXT,
       device TEXT, name TEXT, image TEXT, status TEXT DEFAULT 'pending',
       result TEXT, created INT, done INT);
@@ -129,6 +131,10 @@ def init():
                      ("reset_expires", "INT"), ("reset_sent", "INT")):
         if col not in cols:
             c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+    rcols = {r[1] for r in c.execute("PRAGMA table_info(records)")}
+    for col in ("reply", "tag"):
+        if col not in rcols:
+            c.execute(f"ALTER TABLE records ADD COLUMN {col} TEXT")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email "
               "ON users(email COLLATE NOCASE) WHERE email IS NOT NULL AND email<>''")
     c.commit(); c.close()
@@ -425,11 +431,14 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(recognize(body))
             if p == "/api/v1/records/create":
                 rid = body.get("id") or uuid.uuid4().hex
-                c.execute("INSERT OR REPLACE INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                c.execute("INSERT OR REPLACE INTO records(id,device,time,name,kcal,carb,"
+                    "protein,fat,fiber,sugar,sodium,ratio,note,review,reply,tag) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (rid, device, body.get("time", int(time.time()*1000)), body.get("name",""),
                      body.get("kcal",0), body.get("carb",0), body.get("protein",0), body.get("fat",0),
                      body.get("fiber",0), body.get("sugar",0), body.get("sodium",0),
-                     body.get("ratio",100), body.get("note",""), body.get("review","")))
+                     body.get("ratio",100), body.get("note",""), body.get("review",""),
+                     body.get("reply",""), body.get("tag","")))
                 c.commit(); return self.send_json({"ok": True, "id": rid})
             if p == "/api/v1/records/list":
                 rows = c.execute("SELECT * FROM records WHERE device=? ORDER BY time DESC LIMIT 500",
@@ -437,6 +446,43 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"records": [dict(r) for r in rows]})
             if p == "/api/v1/records/delete":
                 c.execute("DELETE FROM records WHERE id=? AND device=?", (body.get("id"), device))
+                c.commit(); return self.send_json({"ok": True})
+            if p == "/api/v1/comments/add":
+                text = str(body.get("text") or "").strip()[:30]
+                if not body.get("recordId") or not text:
+                    return self.send_json({"error": "recordId 或回复内容不对"}, 400)
+                cid = uuid.uuid4().hex
+                c.execute("INSERT INTO comments VALUES(?,?,?,?,?,?,?)",
+                    (cid, str(body["recordId"]), body.get("recordOwner",""),
+                     body.get("author") or device, text,
+                     str(body.get("tag") or "")[:20], int(time.time()*1000)))
+                # also mirror onto the record itself for dashboard reads
+                c.execute("UPDATE records SET reply=?, tag=? WHERE id=?",
+                    (text, str(body.get("tag") or "")[:20], str(body["recordId"])))
+                c.commit(); return self.send_json({"ok": True, "id": cid})
+            if p == "/api/v1/comments/list":
+                owner = body.get("recordOwner") or device
+                rows = c.execute("SELECT * FROM comments WHERE record_owner=? "
+                    "ORDER BY time DESC LIMIT 200", (owner,)).fetchall()
+                return self.send_json({"comments": [dict(r) for r in rows]})
+            if p == "/api/v1/comments/delete":
+                c.execute("DELETE FROM comments WHERE id=? OR record_id=?",
+                    (body.get("id",""), str(body.get("recordId",""))))
+                c.execute("UPDATE records SET reply='', tag='' WHERE id=?",
+                    (str(body.get("recordId","")),))
+                c.commit(); return self.send_json({"ok": True})
+            if p == "/api/v1/auth/delete-account":
+                row = user_by_account(c, body.get("account") or body.get("phone") or "")
+                if not row: return self.send_json({"error": "账号不存在"}, 404)
+                authed = (body.get("token") and body.get("token") == row["token"]) or \
+                    (body.get("password") and pw_hash(body["password"]) == row["pw"])
+                if not authed:
+                    return self.send_json({"error": "请填当前密码确认注销"}, 401)
+                c.execute("DELETE FROM records WHERE device=?", (row["phone"],))
+                c.execute("DELETE FROM comments WHERE author=? OR record_owner=?",
+                          (row["phone"], row["phone"]))
+                c.execute("UPDATE users SET partner=NULL WHERE partner=?", (row["phone"],))
+                c.execute("DELETE FROM users WHERE phone=?", (row["phone"],))
                 c.commit(); return self.send_json({"ok": True})
             if p == "/api/v1/stats":
                 rows = c.execute("SELECT date(time/1000,'unixepoch','+8 hours') d,"
