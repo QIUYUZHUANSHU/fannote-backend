@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """FanNote backend. Python stdlib only. Run: python3 server.py
 Env: PORT(8787) RELAY_TOKEN(optional shared token)
-     ADMIN_TOKEN(optional; enables POST /api/v1/admin/reset-password)
+     ADMIN_TOKEN(required to enable POST /api/v1/admin/reset-password)
      SMTP_HOST, SMTP_USER, SMTP_PASS (optional; enables email password reset)
      SMTP_PORT(587) SMTP_FROM(=SMTP_USER) SMTP_STARTTLS(1; 0 to disable)
      VISION_API_KEY, VISION_BASE_URL(default DashScope compatible),
      VISION_MODEL(default qwen-vl-max)  -- key lives ONLY here, never in app.
 No key -> mock recognition (clearly marked "mock": true) for testing.
 """
-import hashlib, json, os, re, secrets, smtplib, sqlite3, time, urllib.parse, urllib.request, uuid
+import hashlib, hmac, json, math, os, re, secrets, smtplib, sqlite3, time, urllib.parse, urllib.request, uuid, threading
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(__file__), "fannote.db")
 TOKEN = os.environ.get("RELAY_TOKEN", "")
-ADMIN_TOKEN_SHA256 = "3e5873f601c80228f8859b728e4610f25c9f4ed3a9d5285bb888b5f749e6bb51"  # sha256 of owner admin token; token itself never in code
 OWNER = os.environ.get("OWNER_ACCOUNT", "")
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "20"))
 VISION_KEY = os.environ.get("VISION_API_KEY", "")
@@ -61,7 +60,47 @@ def nutrition(name, g_lo, g_hi):
     return None
 
 def db():
-    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; return c
+    c = sqlite3.connect(DB, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=15000")
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+
+# Small in-process abuse guard. Production deployments with multiple workers should
+# additionally rate-limit at the reverse proxy/WAF.
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS = {}
+_LOGIN_FAILURES = {}
+
+def rate_limited(key, limit, window_seconds):
+    now = time.time()
+    with _RATE_LOCK:
+        bucket = [stamp for stamp in _RATE_BUCKETS.get(key, []) if now - stamp < window_seconds]
+        if len(bucket) >= limit:
+            _RATE_BUCKETS[key] = bucket
+            return True
+        bucket.append(now)
+        _RATE_BUCKETS[key] = bucket
+        return False
+
+def login_locked(key):
+    now = time.time()
+    with _RATE_LOCK:
+        failures = [stamp for stamp in _LOGIN_FAILURES.get(key, []) if now - stamp < 900]
+        _LOGIN_FAILURES[key] = failures
+        return len(failures) >= 5
+
+def record_login_failure(key):
+    now = time.time()
+    with _RATE_LOCK:
+        failures = [stamp for stamp in _LOGIN_FAILURES.get(key, []) if now - stamp < 900]
+        failures.append(now)
+        _LOGIN_FAILURES[key] = failures
+
+def clear_login_failures(key):
+    with _RATE_LOCK:
+        _LOGIN_FAILURES.pop(key, None)
 
 # Any provider/domain works (qq.com, 163.com, gmail.com, outlook.com, ...):
 # we only check the address shape, never a domain allow-list.
@@ -73,7 +112,25 @@ def norm_email(v):
     return e if e and len(e) <= 254 and EMAIL_RE.match(e) else None
 
 def pw_hash(pw):
-    return hashlib.sha256(str(pw).encode()).hexdigest()
+    # PBKDF2-HMAC-SHA256 with per-password random salt; stdlib-only deployment.
+    salt = secrets.token_bytes(16)
+    rounds = 310000
+    digest = hashlib.pbkdf2_hmac("sha256", str(pw).encode(), salt, rounds)
+    return "pbkdf2_sha256${}${}${}".format(rounds, salt.hex(), digest.hex())
+
+def pw_verify(pw, stored):
+    stored = str(stored or "")
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, rounds, salt_hex, digest_hex = stored.split("$", 3)
+            actual = hashlib.pbkdf2_hmac("sha256", str(pw).encode(),
+                                         bytes.fromhex(salt_hex), int(rounds)).hex()
+            return hmac.compare_digest(actual, digest_hex)
+        except Exception:
+            return False
+    # Backward-compatible verification for existing SHA-256 accounts. A
+    # successful login transparently upgrades the stored hash below.
+    return hmac.compare_digest(hashlib.sha256(str(pw).encode()).hexdigest(), stored)
 
 def user_by_account(c, account):
     account = str(account or "").strip()
@@ -108,6 +165,7 @@ def send_reset_email(to_addr, code):
 
 def init():
     c = db()
+    c.execute("PRAGMA journal_mode=WAL")
     c.executescript("""
     CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, device TEXT, time INT,
       name TEXT, kcal INT, carb REAL, protein REAL, fat REAL, fiber REAL,
@@ -118,17 +176,23 @@ def init():
     CREATE TABLE IF NOT EXISTS live_docs(device TEXT PRIMARY KEY, doc TEXT, updated INT);
     CREATE TABLE IF NOT EXISTS users(phone TEXT PRIMARY KEY, pw TEXT, token TEXT,
       partner TEXT, wechat_openid TEXT, nickname TEXT, avatar TEXT, email TEXT,
-      reset_code_hash TEXT, reset_expires INT, reset_sent INT);
+      reset_code_hash TEXT, reset_expires INT, reset_sent INT, partner_verified INT DEFAULT 0);
     CREATE TABLE IF NOT EXISTS comments(id TEXT PRIMARY KEY, record_id TEXT,
       record_owner TEXT, author TEXT, text TEXT, tag TEXT, time INT);
     CREATE TABLE IF NOT EXISTS review_queue(id TEXT PRIMARY KEY, record_id TEXT,
       device TEXT, name TEXT, image TEXT, status TEXT DEFAULT 'pending',
       result TEXT, created INT, done INT);
+    CREATE TABLE IF NOT EXISTS pair_invites(code TEXT PRIMARY KEY, inviter TEXT NOT NULL,
+      invitee TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      created INT NOT NULL, expires INT NOT NULL, accepted INT);
+    CREATE INDEX IF NOT EXISTS idx_pair_invites_invitee
+      ON pair_invites(invitee, status, expires);
     """)
     # Migrate pre-email databases in place (old users table has no email cols).
     cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
     for col, typ in (("email", "TEXT"), ("reset_code_hash", "TEXT"),
-                     ("reset_expires", "INT"), ("reset_sent", "INT")):
+                     ("reset_expires", "INT"), ("reset_sent", "INT"),
+                     ("partner_verified", "INT DEFAULT 0")):
         if col not in cols:
             c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
     rcols = {r[1] for r in c.execute("PRAGMA table_info(records)")}
@@ -160,6 +224,9 @@ def call_model(base, key, model, body):
     return json.loads(text[text.index("{"):text.rindex("}") + 1])
 
 def recognize(body):
+    image_b64 = str(body.get("imageBase64") or "")
+    if len(image_b64) > 8 * 1024 * 1024:
+        raise ValueError("图片过大，请压缩后重试")
     providers = []
     if VISION_KEY: providers.append((VISION_BASE, VISION_KEY, VISION_MODEL))
     if VISION2_KEY: providers.append((VISION2_BASE, VISION2_KEY, VISION2_MODEL))
@@ -188,9 +255,10 @@ def recognize(body):
     if nut: out.update(nut)
     else:
         out["confidence"] = "low"
-        out["kcal_min"] = round(lo*1.5); out["kcal_max"] = round(hi*1.5)
+        out["nutrition_unknown"] = True
+        out["kcal_min"] = None; out["kcal_max"] = None
         for k in ("carb","protein","fat","fiber","sugar","sodium"):
-            out[k+"_min"] = 0; out[k+"_max"] = 0
+            out[k+"_min"] = None; out[k+"_max"] = None
     return out
 
 class H(BaseHTTPRequestHandler):
@@ -199,19 +267,28 @@ class H(BaseHTTPRequestHandler):
         b = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(b))); self.end_headers()
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.end_headers()
         self.wfile.write(b)
     def do_GET(self):
         if self.path == "/health":
             return self.send_json({"ok": True, "mock": not bool(VISION_KEY), "model": VISION_MODEL})
+        if self.path in ("/api/v1/review/count", "/api/v1/review/next", "/api/v1/review/batch"):
+            if not TOKEN or not secrets.compare_digest(
+                    self.headers.get("Authorization", ""), "Bearer " + TOKEN):
+                return self.send_json({"error": "review worker unauthorized or not configured"}, 401)
         if self.path == "/api/v1/review/count":
             c = db()
             n = c.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0]
             c.close()
             return self.send_json({"pending": n})
         if self.path == "/api/v1/review/next":
-            if TOKEN and self.headers.get("Authorization") != "Bearer " + TOKEN:
-                return self.send_json({"error": "unauthorized"}, 401)
             c = db()
             r = c.execute("SELECT id,record_id,name,image,created FROM review_queue "
                           "WHERE status='pending' ORDER BY (device=?) DESC, created LIMIT 1",
@@ -219,8 +296,6 @@ class H(BaseHTTPRequestHandler):
             c.close()
             return self.send_json({"task": dict(r) if r else None})
         if self.path == "/api/v1/review/batch":
-            if TOKEN and self.headers.get("Authorization") != "Bearer " + TOKEN:
-                return self.send_json({"error": "unauthorized"}, 401)
             c = db()
             rows = c.execute("SELECT id,record_id,name,image,created FROM review_queue "
                 "WHERE status='pending' ORDER BY (device=?) DESC, created LIMIT 10",
@@ -230,28 +305,36 @@ class H(BaseHTTPRequestHandler):
         return self.send_json({"error": "not found"}, 404)
     def do_POST(self):
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        except Exception:
+            raw_length = self.headers.get("Content-Length", "0")
+            length = int(raw_length)
+            if length < 0 or length > 12 * 1024 * 1024:
+                return self.send_json({"error": "request body too large"}, 413)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                return self.send_json({"error": "JSON object required"}, 400)
+        except (ValueError, TypeError, json.JSONDecodeError):
             return self.send_json({"error": "bad json"}, 400)
         device = body.get("deviceId") or "default"
         c = db()
         try:
             p = self.path
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            if p in ("/api/v1/auth/register", "/api/v1/auth/login",
+                     "/api/v1/auth/forgot-password", "/api/v1/auth/forgot"):
+                if rate_limited("auth-ip:" + client_ip, 30, 300):
+                    return self.send_json({"error": "请求过于频繁，请稍后再试", "code": "RATE_LIMITED"}, 429)
             if p == "/api/v1/admin/reset-password":
-                # Highest-privilege recovery: owner resets any account (by
-                # phone or email) even if the user forgot password AND email.
-                # Guarded by ADMIN_TOKEN env OR owner token whose sha256
-                # matches ADMIN_TOKEN_SHA256 (token itself never in code).
+                # Highest-privilege recovery is disabled unless an operator
+                # explicitly provisions a strong secret in the environment.
+                # Never ship a fallback credential or credential verifier.
                 admin_token = os.environ.get("ADMIN_TOKEN", "")
                 provided = self.headers.get("X-Admin-Token", "")
-                ok_env = bool(admin_token) and secrets.compare_digest(provided, admin_token)
-                ok_hash = secrets.compare_digest(
-                    hashlib.sha256(provided.encode()).hexdigest(), ADMIN_TOKEN_SHA256)
-                if not (ok_env or ok_hash):
+                if len(admin_token) < 32 or not secrets.compare_digest(provided, admin_token):
                     return self.send_json({"error": "unauthorized"}, 401)
                 account = str(body.get("account") or "").strip()
-                if not account or not body.get("newPassword"):
-                    return self.send_json({"error": "account 或 newPassword 不对"}, 400)
+                new_password = str(body.get("newPassword") or "")
+                if not account or len(new_password) < 8 or len(new_password) > 128:
+                    return self.send_json({"error": "account 或 newPassword 不对；密码需为 8–128 个字符"}, 400)
                 row = user_by_account(c, account)
                 if not row:
                     return self.send_json({"error": "账号不存在"}, 404)
@@ -260,18 +343,20 @@ class H(BaseHTTPRequestHandler):
                           (pw_hash(body["newPassword"]), secrets.token_hex(16),
                            row["phone"]))
                 c.commit()
-                return self.send_json({"ok": True, "phone": row["phone"],
-                                       "email": row["email"]})
-            if TOKEN and body.get("relayToken") != TOKEN and \
-               self.headers.get("Authorization") != "Bearer " + TOKEN:
-                return self.send_json({"error": "unauthorized"}, 401)
+                # Do not echo account identifiers from a privileged recovery route.
+                return self.send_json({"ok": True})
             if p in ("/api/v1/auth/register", "/api/v1/auth/login"):
                 account = str(body.get("account") or body.get("phone")
                               or body.get("email") or "").strip()
-                pw = pw_hash(body.get("password", ""))
-                if not account or not body.get("password"):
+                password = str(body.get("password") or "")
+                if not account or not password:
                     return self.send_json({"error": "账号或密码不对"}, 400)
+                if len(account) > 254:
+                    return self.send_json({"error": "账号长度不正确"}, 400)
                 if p.endswith("register"):
+                    if len(password) < 8 or len(password) > 128:
+                        return self.send_json({"error": "密码长度需为 8–128 个字符"}, 400)
+                    pw = pw_hash(password)
                     email_raw = str(body.get("email") or "").strip()
                     email = norm_email(email_raw) if email_raw else None
                     if email_raw and not email:
@@ -286,31 +371,51 @@ class H(BaseHTTPRequestHandler):
                         email = acct_email; phone = email
                     else:
                         phone = account
-                        if len(phone) < 11:
-                            return self.send_json({"error": "手机号或密码不对"}, 400)
+                        if not re.fullmatch(r"\+?[0-9]{8,15}", phone):
+                            return self.send_json({"error": "手机号格式不正确"}, 400)
                     if c.execute("SELECT 1 FROM users WHERE phone=?", (phone,)).fetchone():
                         return self.send_json({"error": "已注册，直接登录"}, 409)
                     if email and c.execute(
                             "SELECT 1 FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone():
                         return self.send_json({"error": "该邮箱已被绑定", "code": "EMAIL_TAKEN"}, 409)
-                    token = secrets.token_hex(16)
+                    token = secrets.token_urlsafe(32)
                     c.execute("INSERT INTO users(phone,pw,token,email) VALUES(?,?,?,?)",
                               (phone, pw, token, email))
                     c.commit()
                     return self.send_json({"ok": True, "token": token, "phone": phone,
                                            "email": email})
+                failure_key = client_ip + ":" + account.lower()
+                if login_locked(failure_key):
+                    return self.send_json({"error": "登录尝试过多，请 15 分钟后再试",
+                                            "code": "LOGIN_LOCKED"}, 429)
                 row = user_by_account(c, account)
-                if not row or row["pw"] != pw:
+                if not row or not pw_verify(password, row["pw"]):
+                    record_login_failure(failure_key)
                     return self.send_json({"error": "手机号/邮箱或密码错误"}, 401)
+                clear_login_failures(failure_key)
+                if not str(row["pw"]).startswith("pbkdf2_sha256$"):
+                    c.execute("UPDATE users SET pw=? WHERE phone=?",
+                              (pw_hash(body.get("password", "")), row["phone"]))
+                    c.commit()
                 return self.send_json({"ok": True, "token": row["token"], "phone": row["phone"],
                                        "email": row["email"], "partner": row["partner"]})
             if p in ("/api/v1/auth/bind-email", "/api/v1/profile/bind-email"):
-                row = user_by_account(c, body.get("account") or body.get("phone") or "")
+                # This route is handled before the shared auth gate below, so perform
+                # its own Bearer validation and derive identity exclusively from it.
+                auth_header = self.headers.get("Authorization", "")
+                bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+                principal_row = c.execute("SELECT phone,token FROM users WHERE token=?", (bearer,)).fetchone()
+                if not bearer or not principal_row or not secrets.compare_digest(principal_row["token"], bearer):
+                    return self.send_json({"error": "需要登录，请重新登录", "code": "AUTH_REQUIRED"}, 401)
+                principal = principal_row["phone"]
+                claimed = str(body.get("phone") or body.get("account") or body.get("deviceId") or "")
+                if claimed and claimed != principal:
+                    return self.send_json({"error": "不能访问其他账号的数据", "code": "ACCOUNT_MISMATCH"}, 403)
+                row = c.execute("SELECT * FROM users WHERE phone=?", (principal,)).fetchone()
                 if not row: return self.send_json({"error": "账号不存在"}, 404)
-                authed = (body.get("token") and body.get("token") == row["token"]) or \
-                    (body.get("password") and pw_hash(body["password"]) == row["pw"])
+                authed = bool(body.get("password") and pw_verify(body["password"], row["pw"]))
                 if not authed:
-                    return self.send_json({"error": "请填当前密码确认绑定"}, 401)
+                    return self.send_json({"error": "请填当前账号密码确认绑定"}, 401)
                 email = norm_email(body.get("email"))
                 if not email:
                     return self.send_json({"error": "邮箱格式不对", "code": "EMAIL_INVALID"}, 400)
@@ -345,27 +450,27 @@ class H(BaseHTTPRequestHandler):
                     try:
                         send_reset_email(email, code)
                     except Exception as e:
-                        return self.send_json(
-                            {"error": "验证码邮件发送失败：" + str(e),
-                             "code": "SMTP_SEND_FAILED"}, 502)
-                # Same response whether or not the email is registered.
-                return self.send_json({"ok": True, "message": "若该邮箱已绑定，验证码已发送"})
+                        # Avoid account enumeration through different HTTP responses.
+                        print("FanNote password-reset mail delivery failed:", type(e).__name__)
+                # Same response whether or not the email is registered or delivery failed.
+                return self.send_json({"ok": True, "message": "若该邮箱已绑定且邮件服务正常，验证码将发送"})
             if p in ("/api/v1/auth/reset-password", "/api/v1/auth/reset"):
                 email = norm_email(body.get("email") or body.get("account"))
                 code = str(body.get("code") or "").strip()
-                if not email or not code or not body.get("newPassword"):
-                    return self.send_json({"error": "邮箱、验证码或新密码不对"}, 400)
+                new_password = str(body.get("newPassword") or "")
+                if not email or not code or len(new_password) < 8 or len(new_password) > 128:
+                    return self.send_json({"error": "邮箱、验证码或新密码不对；新密码需为 8–128 个字符"}, 400)
                 row = c.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE",
                                 (email,)).fetchone()
                 if (not row or not row["reset_code_hash"]
-                        or pw_hash(code) != row["reset_code_hash"]
+                        or not pw_verify(code, row["reset_code_hash"])
                         or int(time.time()) > (row["reset_expires"] or 0)):
                     return self.send_json({"error": "验证码不对或已过期",
                                            "code": "RESET_CODE_INVALID"}, 401)
-                token = secrets.token_hex(16)
+                token = secrets.token_urlsafe(32)
                 c.execute("UPDATE users SET pw=?, token=?, reset_code_hash=NULL, "
                           "reset_expires=NULL WHERE phone=?",
-                          (pw_hash(body["newPassword"]), token, row["phone"]))
+                          (pw_hash(new_password), token, row["phone"]))
                 c.commit()
                 return self.send_json({"ok": True, "token": token, "phone": row["phone"],
                                        "email": email})
@@ -383,25 +488,121 @@ class H(BaseHTTPRequestHandler):
                 if "openid" not in wx: return self.send_json({"error": str(wx)}, 401)
                 row = c.execute("SELECT * FROM users WHERE wechat_openid=?", (wx["openid"],)).fetchone()
                 if not row:
-                    token = secrets.token_hex(16)
+                    token = secrets.token_urlsafe(32)
                     phone = "wx_" + wx["openid"][:16]
                     c.execute("INSERT INTO users(phone,pw,token,wechat_openid) VALUES(?,?,?,?)",
                               (phone, "", token, wx["openid"])); c.commit()
                     return self.send_json({"ok": True, "token": token, "phone": phone})
                 return self.send_json({"ok": True, "token": row["token"], "phone": row["phone"]})
+            # Public endpoints are limited to account creation/login/recovery and
+            # the OAuth code exchange. Every data-bearing endpoint requires a
+            # per-user session token; caller-supplied phone/deviceId is never identity.
+            public_paths = {
+                "/api/v1/auth/register", "/api/v1/auth/login",
+                "/api/v1/auth/forgot-password", "/api/v1/auth/forgot",
+                "/api/v1/auth/reset-password", "/api/v1/auth/reset",
+                "/api/v1/auth/wechat", "/api/v1/review/result",
+            }
+            if p not in public_paths:
+                auth_header = self.headers.get("Authorization", "")
+                bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+                if not bearer:
+                    return self.send_json({"error": "需要登录，请重新登录", "code": "AUTH_REQUIRED"}, 401)
+                user = c.execute("SELECT phone,token FROM users WHERE token=?", (bearer,)).fetchone()
+                if not user or not secrets.compare_digest(user["token"], bearer):
+                    return self.send_json({"error": "登录已失效，请重新登录", "code": "AUTH_INVALID"}, 401)
+                principal = user["phone"]
+                claimed = str(body.get("phone") or body.get("account") or body.get("deviceId") or "")
+                if claimed and claimed != principal:
+                    return self.send_json({"error": "不能访问其他账号的数据", "code": "ACCOUNT_MISMATCH"}, 403)
+                body["phone"] = principal
+                body["deviceId"] = principal
+                device = principal
+
             if p == "/api/v1/space/bind":
-                me = body.get("phone","")
-                prow = user_by_account(c, body.get("partnerPhone") or body.get("partnerEmail") or "")
-                if not prow:
-                    return self.send_json({"error": "对方还没注册，先让她注册"}, 404)
-                partner = prow["phone"]
-                c.execute("UPDATE users SET partner=? WHERE phone=?", (partner, me))
-                c.execute("UPDATE users SET partner=? WHERE phone=?", (me, partner))
-                c.commit(); return self.send_json({"ok": True})
+                return self.send_json({"error": "请使用双向邀请：发送邀请后由对方登录并确认",
+                                       "code": "USE_TWO_PARTY_INVITE"}, 409)
+            if p == "/api/v1/space/invite":
+                if rate_limited("pair-invite:" + device, 5, 3600):
+                    return self.send_json({"error": "邀请发送过于频繁，请稍后再试", "code": "RATE_LIMITED"}, 429)
+                invitee = str(body.get("partnerPhone") or body.get("invitee") or "").strip()
+                if not re.fullmatch(r"\+?[0-9]{8,15}", invitee):
+                    return self.send_json({"error": "请输入有效的对方手机号"}, 400)
+                if invitee == device:
+                    return self.send_json({"error": "不能邀请自己"}, 400)
+                target = c.execute("SELECT phone,partner,partner_verified FROM users WHERE phone=?",
+                                   (invitee,)).fetchone()
+                if not target:
+                    return self.send_json({"error": "对方尚未注册，请让对方先创建账号"}, 404)
+                mine = c.execute("SELECT partner,partner_verified FROM users WHERE phone=?",
+                                 (device,)).fetchone()
+                if (mine and mine["partner_verified"] and mine["partner"]) or target["partner"]:
+                    return self.send_json({"error": "你或对方已经绑定其他双人空间，请先解绑"}, 409)
+                now = int(time.time())
+                # Invalidate older pending invitations from this inviter to this invitee.
+                c.execute("UPDATE pair_invites SET status='superseded' "
+                          "WHERE inviter=? AND invitee=? AND status='pending'", (device, invitee))
+                code = secrets.token_urlsafe(9)
+                c.execute("INSERT INTO pair_invites(code,inviter,invitee,status,created,expires) "
+                          "VALUES(?,?,?,'pending',?,?)",
+                          (code, device, invitee, now, now + 7 * 86400))
+                c.commit()
+                return self.send_json({"ok": True, "inviteCode": code,
+                                       "expiresAt": now + 7 * 86400,
+                                       "message": "邀请已创建，需由对方登录并确认"})
+            if p == "/api/v1/space/invite/accept":
+                if rate_limited("pair-accept-ip:" + client_ip, 20, 900):
+                    return self.send_json({"error": "邀请码尝试过于频繁", "code": "RATE_LIMITED"}, 429)
+                c.execute("BEGIN IMMEDIATE")
+                code = str(body.get("inviteCode") or "").strip()
+                if not code or len(code) > 64:
+                    return self.send_json({"error": "邀请码格式不正确"}, 400)
+                invite = c.execute("SELECT * FROM pair_invites WHERE code=? AND status='pending'",
+                                   (code,)).fetchone()
+                if not invite or invite["invitee"] != device:
+                    return self.send_json({"error": "邀请码无效或不是发给当前账号的", "code": "INVITE_INVALID"}, 404)
+                now = int(time.time())
+                if invite["expires"] < now:
+                    c.execute("UPDATE pair_invites SET status='expired' WHERE code=?", (code,))
+                    c.commit()
+                    return self.send_json({"error": "邀请已过期，请让对方重新发送", "code": "INVITE_EXPIRED"}, 410)
+                inviter = invite["inviter"]
+                mine = c.execute("SELECT partner FROM users WHERE phone=?", (device,)).fetchone()
+                theirs = c.execute("SELECT partner FROM users WHERE phone=?", (inviter,)).fetchone()
+                if not mine or not theirs or mine["partner"] or theirs["partner"]:
+                    return self.send_json({"error": "你或邀请方已经加入其他双人空间", "code": "ALREADY_PAIRED"}, 409)
+                c.execute("UPDATE users SET partner=?,partner_verified=1 WHERE phone=?", (inviter, device))
+                c.execute("UPDATE users SET partner=?,partner_verified=1 WHERE phone=?", (device, inviter))
+                c.execute("UPDATE pair_invites SET status='accepted',accepted=? WHERE code=?", (now, code))
+                c.execute("UPDATE pair_invites SET status='cancelled' WHERE status='pending' "
+                          "AND (inviter=? OR invitee=?) AND code<>?", (device, device, code))
+                c.execute("UPDATE pair_invites SET status='cancelled' WHERE status='pending' "
+                          "AND (inviter=? OR invitee=?) AND code<>?", (inviter, inviter, code))
+                c.commit()
+                return self.send_json({"ok": True, "partner": inviter,
+                                       "message": "双人空间已建立，双方均已确认"})
+            if p == "/api/v1/space/unbind":
+                row = c.execute("SELECT partner,partner_verified FROM users WHERE phone=?",
+                                (device,)).fetchone()
+                partner = row["partner"] if row and row["partner_verified"] else None
+                if partner:
+                    c.execute("UPDATE users SET partner=NULL,partner_verified=0 WHERE phone IN (?,?)",
+                              (device, partner))
+                else:
+                    c.execute("UPDATE users SET partner=NULL,partner_verified=0 WHERE phone=?", (device,))
+                c.execute("UPDATE pair_invites SET status='cancelled' WHERE status='pending' "
+                          "AND (inviter=? OR invitee=?)", (device, device))
+                c.commit()
+                return self.send_json({"ok": True, "unbound": bool(partner)})
             if p == "/api/v1/space/dashboard":
                 me = body.get("phone","")
-                row = c.execute("SELECT partner FROM users WHERE phone=?", (me,)).fetchone()
-                partner = row["partner"] if row else None
+                row = c.execute("SELECT partner,partner_verified FROM users WHERE phone=?", (me,)).fetchone()
+                partner = row["partner"] if row and row["partner_verified"] else None
+                if partner:
+                    reciprocal = c.execute("SELECT partner,partner_verified FROM users WHERE phone=?",
+                                            (partner,)).fetchone()
+                    if not reciprocal or reciprocal["partner"] != me or not reciprocal["partner_verified"]:
+                        partner = None
                 def today(acct):
                     if not acct: return {"kcal": 0, "records": []}
                     # 'today' in China time (cloud hosts run UTC)
@@ -413,9 +614,15 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"me": today(me), "partner": today(partner),
                                        "partnerPhone": partner})
             if p == "/api/v1/profile/update":
+                avatar = body.get("avatarBase64")
+                if avatar is not None and (not isinstance(avatar, str) or len(avatar) > 3 * 1024 * 1024):
+                    return self.send_json({"error": "头像数据过大或格式不正确"}, 413)
+                nickname = body.get("nickname")
+                if nickname is not None and (not isinstance(nickname, str) or len(nickname) > 40):
+                    return self.send_json({"error": "昵称最多 40 个字符"}, 400)
                 c.execute("UPDATE users SET nickname=COALESCE(?,nickname), "
                           "avatar=COALESCE(?,avatar) WHERE phone=?",
-                          (body.get("nickname"), body.get("avatarBase64"), body.get("phone","")))
+                          (nickname, avatar, body.get("phone","")))
                 c.commit(); return self.send_json({"ok": True})
             if p == "/api/v1/profile/get":
                 row = c.execute("SELECT nickname,avatar,partner,email FROM users WHERE phone=?",
@@ -423,22 +630,70 @@ class H(BaseHTTPRequestHandler):
                 if not row: return self.send_json({"error": "not found"}, 404)
                 out = dict(row)
                 if row["partner"]:
-                    pr = c.execute("SELECT nickname,avatar FROM users WHERE phone=?",
-                                   (row["partner"],)).fetchone()
-                    out["partnerProfile"] = dict(pr) if pr else None
+                    own = c.execute("SELECT partner_verified FROM users WHERE phone=?",
+                                    (body.get("phone",""),)).fetchone()
+                    reciprocal = c.execute("SELECT partner,partner_verified FROM users WHERE phone=?",
+                                           (row["partner"],)).fetchone()
+                    if (own and own["partner_verified"] and reciprocal
+                            and reciprocal["partner"] == body.get("phone")
+                            and reciprocal["partner_verified"]):
+                        pr = c.execute("SELECT nickname,avatar FROM users WHERE phone=?",
+                                       (row["partner"],)).fetchone()
+                        out["partnerProfile"] = dict(pr) if pr else None
+                    else:
+                        out["partnerProfile"] = None
+                        out["partner"] = None
                 return self.send_json(out)
             if p in ("/api/v1/food/recognize", "/api/v1/food/analyze"):
                 return self.send_json(recognize(body))
             if p == "/api/v1/records/create":
-                rid = body.get("id") or uuid.uuid4().hex
+                rid = str(body.get("id") or uuid.uuid4().hex).strip()
+                name = body.get("name", "")
+                text_fields = {
+                    "note": (body.get("note", ""), 1000),
+                    "review": (body.get("review", ""), 500),
+                    "reply": (body.get("reply", ""), 500),
+                    "tag": (body.get("tag", ""), 50),
+                }
+                if not rid or len(rid) > 128 or not isinstance(name, str) or not name.strip() or len(name) > 120:
+                    return self.send_json({"error": "记录ID或食物名称格式不正确"}, 400)
+                for field, (value, limit) in text_fields.items():
+                    if not isinstance(value, str) or len(value) > limit:
+                        return self.send_json({"error": field + "内容过长或格式不正确"}, 400)
+                try:
+                    record_time = int(body.get("time", int(time.time()*1000)))
+                    ratio = int(body.get("ratio", 100))
+                except (TypeError, ValueError, OverflowError):
+                    return self.send_json({"error": "时间或食用比例格式不正确"}, 400)
+                if record_time < 0 or record_time > 4102444800000 or ratio < 1 or ratio > 100:
+                    return self.send_json({"error": "时间或食用比例超出允许范围"}, 400)
+                numeric_limits = {
+                    "kcal": (0, 100000), "carb": (0, 10000), "protein": (0, 10000),
+                    "fat": (0, 10000), "fiber": (0, 10000), "sugar": (0, 10000),
+                    "sodium": (0, 100000),
+                }
+                numbers = {}
+                for field, (low, high) in numeric_limits.items():
+                    value = body.get(field, 0)
+                    if isinstance(value, bool):
+                        return self.send_json({"error": field + "必须是有效数字"}, 400)
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError, OverflowError):
+                        return self.send_json({"error": field + "必须是有效数字"}, 400)
+                    if not math.isfinite(number) or number < low or number > high:
+                        return self.send_json({"error": field + "超出允许范围"}, 400)
+                    numbers[field] = int(number) if field == "kcal" else number
+                existing = c.execute("SELECT device FROM records WHERE id=?", (rid,)).fetchone()
+                if existing and existing["device"] != device:
+                    return self.send_json({"error": "记录ID冲突", "code": "RECORD_ID_CONFLICT"}, 409)
                 c.execute("INSERT OR REPLACE INTO records(id,device,time,name,kcal,carb,"
                     "protein,fat,fiber,sugar,sodium,ratio,note,review,reply,tag) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (rid, device, body.get("time", int(time.time()*1000)), body.get("name",""),
-                     body.get("kcal",0), body.get("carb",0), body.get("protein",0), body.get("fat",0),
-                     body.get("fiber",0), body.get("sugar",0), body.get("sodium",0),
-                     body.get("ratio",100), body.get("note",""), body.get("review",""),
-                     body.get("reply",""), body.get("tag","")))
+                    (rid, device, record_time, name.strip(), numbers["kcal"], numbers["carb"],
+                     numbers["protein"], numbers["fat"], numbers["fiber"], numbers["sugar"],
+                     numbers["sodium"], ratio, text_fields["note"][0], text_fields["review"][0],
+                     text_fields["reply"][0], text_fields["tag"][0]))
                 c.commit(); return self.send_json({"ok": True, "id": rid})
             if p == "/api/v1/records/list":
                 rows = c.execute("SELECT * FROM records WHERE device=? ORDER BY time DESC LIMIT 500",
@@ -451,37 +706,52 @@ class H(BaseHTTPRequestHandler):
                 text = str(body.get("text") or "").strip()[:30]
                 if not body.get("recordId") or not text:
                     return self.send_json({"error": "recordId 或回复内容不对"}, 400)
+                target = c.execute("SELECT device FROM records WHERE id=?", (str(body["recordId"]),)).fetchone()
+                if not target or target["device"] != device:
+                    return self.send_json({"error": "只能回复自己的记录"}, 403)
                 cid = uuid.uuid4().hex
                 c.execute("INSERT INTO comments VALUES(?,?,?,?,?,?,?)",
-                    (cid, str(body["recordId"]), body.get("recordOwner",""),
-                     body.get("author") or device, text,
+                    (cid, str(body["recordId"]), device,
+                     device, text,
                      str(body.get("tag") or "")[:20], int(time.time()*1000)))
                 # also mirror onto the record itself for dashboard reads
                 c.execute("UPDATE records SET reply=?, tag=? WHERE id=?",
                     (text, str(body.get("tag") or "")[:20], str(body["recordId"])))
                 c.commit(); return self.send_json({"ok": True, "id": cid})
             if p == "/api/v1/comments/list":
-                owner = body.get("recordOwner") or device
+                owner = device
                 rows = c.execute("SELECT * FROM comments WHERE record_owner=? "
                     "ORDER BY time DESC LIMIT 200", (owner,)).fetchall()
                 return self.send_json({"comments": [dict(r) for r in rows]})
             if p == "/api/v1/comments/delete":
-                c.execute("DELETE FROM comments WHERE id=? OR record_id=?",
-                    (body.get("id",""), str(body.get("recordId",""))))
-                c.execute("UPDATE records SET reply='', tag='' WHERE id=?",
-                    (str(body.get("recordId","")),))
+                rid = str(body.get("recordId", ""))
+                target = c.execute("SELECT device FROM records WHERE id=?", (rid,)).fetchone()
+                if target and target["device"] != device:
+                    return self.send_json({"error": "无权删除这条回复"}, 403)
+                c.execute("DELETE FROM comments WHERE (id=? OR record_id=?) AND record_owner=?",
+                    (body.get("id",""), rid, device))
+                c.execute("UPDATE records SET reply='', tag='' WHERE id=? AND device=?",
+                    (rid, device))
                 c.commit(); return self.send_json({"ok": True})
             if p == "/api/v1/auth/delete-account":
-                row = user_by_account(c, body.get("account") or body.get("phone") or "")
+                # The authenticated principal may delete only their own account.
+                row = c.execute("SELECT * FROM users WHERE phone=?", (device,)).fetchone()
                 if not row: return self.send_json({"error": "账号不存在"}, 404)
                 authed = (body.get("token") and body.get("token") == row["token"]) or \
-                    (body.get("password") and pw_hash(body["password"]) == row["pw"])
+                    (body.get("password") and pw_verify(body["password"], row["pw"]))
                 if not authed:
                     return self.send_json({"error": "请填当前密码确认注销"}, 401)
                 c.execute("DELETE FROM records WHERE device=?", (row["phone"],))
                 c.execute("DELETE FROM comments WHERE author=? OR record_owner=?",
                           (row["phone"], row["phone"]))
-                c.execute("UPDATE users SET partner=NULL WHERE partner=?", (row["phone"],))
+                c.execute("DELETE FROM approvals WHERE device=?", (row["phone"],))
+                c.execute("DELETE FROM buddies WHERE device=? OR buddy=?",
+                          (row["phone"], row["phone"]))
+                c.execute("DELETE FROM live_docs WHERE device=?", (row["phone"],))
+                c.execute("DELETE FROM review_queue WHERE device=?", (row["phone"],))
+                c.execute("UPDATE users SET partner=NULL,partner_verified=0 WHERE partner=?", (row["phone"],))
+                c.execute("UPDATE pair_invites SET status='cancelled' WHERE inviter=? OR invitee=?",
+                          (row["phone"], row["phone"]))
                 c.execute("DELETE FROM users WHERE phone=?", (row["phone"],))
                 c.commit(); return self.send_json({"ok": True})
             if p == "/api/v1/stats":
@@ -500,9 +770,11 @@ class H(BaseHTTPRequestHandler):
                 c.commit(); return self.send_json({"id": aid})
             if p == "/api/v1/approval/vote":
                 col = "yes" if body.get("agree") else "no"
-                c.execute(f"UPDATE approvals SET {col}={col}+1 WHERE id=?", (body.get("id"),))
+                c.execute(f"UPDATE approvals SET {col}={col}+1 WHERE id=? AND device=?",
+                          (body.get("id"), device))
                 c.commit()
-                r = c.execute("SELECT yes,no FROM approvals WHERE id=?", (body.get("id"),)).fetchone()
+                r = c.execute("SELECT yes,no FROM approvals WHERE id=? AND device=?",
+                              (body.get("id"), device)).fetchone()
                 return self.send_json(dict(r) if r else {"error": "not found"})
             if p == "/api/v1/live/sync":
                 if body.get("doc") is not None:
@@ -525,20 +797,26 @@ class H(BaseHTTPRequestHandler):
                           int(time.time()*1000)))
                 c.commit(); return self.send_json({"ok": True, "queueId": qid})
             if p == "/api/v1/review/result":
+                if not TOKEN or not secrets.compare_digest(
+                        self.headers.get("Authorization", ""), "Bearer " + TOKEN):
+                    return self.send_json({"error": "review worker unauthorized or not configured"}, 401)
                 # Shadan (cloud patrol) writes back structured ranges; image deleted after review
-                c.execute("UPDATE review_queue SET status='done', result=?, image='', done=? "
+                updated = c.execute("UPDATE review_queue SET status='done', result=?, image='', done=? "
                           "WHERE id=?", (json.dumps(body.get("result",{}), ensure_ascii=False),
-                          int(time.time()*1000), body.get("id")))
+                          int(time.time()*1000), body.get("id"))).rowcount
+                if not updated:
+                    return self.send_json({"error": "review task not found"}, 404)
                 c.commit(); return self.send_json({"ok": True})
             if p == "/api/v1/review/status":
-                r = c.execute("SELECT status,result FROM review_queue WHERE record_id=? "
-                              "ORDER BY created DESC LIMIT 1", (body.get("recordId"),)).fetchone()
+                r = c.execute("SELECT status,result FROM review_queue WHERE record_id=? AND device=? "
+                              "ORDER BY created DESC LIMIT 1", (body.get("recordId"), device)).fetchone()
                 if not r: return self.send_json({"status": "none"})
                 return self.send_json({"status": r["status"],
                     "result": json.loads(r["result"]) if r["result"] else None})
             return self.send_json({"error": "not found"}, 404)
         except Exception as e:
-            return self.send_json({"error": str(e)}, 500)
+            print("FanNote API internal error:", type(e).__name__)
+            return self.send_json({"error": "服务器内部错误", "code": "INTERNAL_ERROR"}, 500)
         finally:
             c.close()
 
