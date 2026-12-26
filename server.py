@@ -8,7 +8,7 @@ No key -> mock recognition (clearly marked "mock": true) for testing.
 import hashlib, json, os, secrets, sqlite3, time, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DB = os.path.join(os.path.dirname(__file__), "fannote.db")
+DB = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(__file__), "fannote.db")
 TOKEN = os.environ.get("RELAY_TOKEN", "")
 OWNER = os.environ.get("OWNER_ACCOUNT", "")
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "20"))
@@ -224,8 +224,9 @@ class H(BaseHTTPRequestHandler):
                 partner = row["partner"] if row else None
                 def today(acct):
                     if not acct: return {"kcal": 0, "records": []}
+                    # 'today' in China time (cloud hosts run UTC)
                     rows = c.execute("SELECT * FROM records WHERE device=? AND "
-                        "date(time/1000,'unixepoch','localtime')=date('now','localtime') "
+                        "date(time/1000,'unixepoch','+8 hours')=date('now','+8 hours') "
                         "ORDER BY time DESC", (acct,)).fetchall()
                     return {"kcal": sum(r["kcal"]*r["ratio"]//100 for r in rows),
                             "records": [dict(r) for r in rows]}
@@ -246,7 +247,7 @@ class H(BaseHTTPRequestHandler):
                                    (row["partner"],)).fetchone()
                     out["partnerProfile"] = dict(pr) if pr else None
                 return self.send_json(out)
-            if p == "/api/v1/food/recognize":
+            if p in ("/api/v1/food/recognize", "/api/v1/food/analyze"):
                 return self.send_json(recognize(body))
             if p == "/api/v1/records/create":
                 rid = body.get("id") or uuid.uuid4().hex
@@ -264,7 +265,7 @@ class H(BaseHTTPRequestHandler):
                 c.execute("DELETE FROM records WHERE id=? AND device=?", (body.get("id"), device))
                 c.commit(); return self.send_json({"ok": True})
             if p == "/api/v1/stats":
-                rows = c.execute("SELECT date(time/1000,'unixepoch','localtime') d,"
+                rows = c.execute("SELECT date(time/1000,'unixepoch','+8 hours') d,"
                     "SUM(kcal*ratio/100) kcal FROM records WHERE device=? GROUP BY d "
                     "ORDER BY d DESC LIMIT 30", (device,)).fetchall()
                 return self.send_json({"days": [dict(r) for r in rows]})
