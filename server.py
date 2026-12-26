@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """FanNote backend. Python stdlib only. Run: python3 server.py
 Env: PORT(8787) RELAY_TOKEN(optional shared token)
+     ADMIN_TOKEN(optional; enables POST /api/v1/admin/reset-password)
+     SMTP_HOST, SMTP_USER, SMTP_PASS (optional; enables email password reset)
+     SMTP_PORT(587) SMTP_FROM(=SMTP_USER) SMTP_STARTTLS(1; 0 to disable)
      VISION_API_KEY, VISION_BASE_URL(default DashScope compatible),
      VISION_MODEL(default qwen-vl-max)  -- key lives ONLY here, never in app.
 No key -> mock recognition (clearly marked "mock": true) for testing.
 """
-import hashlib, json, os, secrets, sqlite3, time, urllib.parse, urllib.request, uuid
+import hashlib, json, os, re, secrets, smtplib, sqlite3, time, urllib.parse, urllib.request, uuid
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(__file__), "fannote.db")
@@ -58,6 +62,49 @@ def nutrition(name, g_lo, g_hi):
 def db():
     c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; return c
 
+# Any provider/domain works (qq.com, 163.com, gmail.com, outlook.com, ...):
+# we only check the address shape, never a domain allow-list.
+EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+                      r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                      r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+def norm_email(v):
+    e = str(v or "").strip().lower()
+    return e if e and len(e) <= 254 and EMAIL_RE.match(e) else None
+
+def pw_hash(pw):
+    return hashlib.sha256(str(pw).encode()).hexdigest()
+
+def user_by_account(c, account):
+    account = str(account or "").strip()
+    if "@" in account:
+        e = norm_email(account)
+        if e:
+            row = c.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (e,)).fetchone()
+            if row: return row
+    return c.execute("SELECT * FROM users WHERE phone=?", (account,)).fetchone()
+
+def smtp_configured():
+    return bool(os.environ.get("SMTP_HOST") and os.environ.get("SMTP_USER")
+                and os.environ.get("SMTP_PASS"))
+
+def send_reset_email(to_addr, code):
+    host = os.environ["SMTP_HOST"]; user = os.environ["SMTP_USER"]
+    password = os.environ["SMTP_PASS"]
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    msg = EmailMessage()
+    msg["Subject"] = "饭小记密码重置验证码"
+    msg["From"] = os.environ.get("SMTP_FROM") or user
+    msg["To"] = to_addr
+    msg.set_content(f"你的饭小记密码重置验证码是：{code}\n10 分钟内有效，请勿告诉他人。")
+    starttls = os.environ.get("SMTP_STARTTLS", "1").strip().lower() not in ("0", "false", "no")
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as s:
+            s.login(user, password); s.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as s:
+            if starttls: s.starttls()
+            s.login(user, password); s.send_message(msg)
+
 def init():
     c = db()
     c.executescript("""
@@ -69,11 +116,21 @@ def init():
     CREATE TABLE IF NOT EXISTS buddies(device TEXT, buddy TEXT, PRIMARY KEY(device,buddy));
     CREATE TABLE IF NOT EXISTS live_docs(device TEXT PRIMARY KEY, doc TEXT, updated INT);
     CREATE TABLE IF NOT EXISTS users(phone TEXT PRIMARY KEY, pw TEXT, token TEXT,
-      partner TEXT, wechat_openid TEXT, nickname TEXT, avatar TEXT);
+      partner TEXT, wechat_openid TEXT, nickname TEXT, avatar TEXT, email TEXT,
+      reset_code_hash TEXT, reset_expires INT, reset_sent INT);
     CREATE TABLE IF NOT EXISTS review_queue(id TEXT PRIMARY KEY, record_id TEXT,
       device TEXT, name TEXT, image TEXT, status TEXT DEFAULT 'pending',
       result TEXT, created INT, done INT);
-    """); c.commit(); c.close()
+    """)
+    # Migrate pre-email databases in place (old users table has no email cols).
+    cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
+    for col, typ in (("email", "TEXT"), ("reset_code_hash", "TEXT"),
+                     ("reset_expires", "INT"), ("reset_sent", "INT")):
+        if col not in cols:
+            c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email "
+              "ON users(email COLLATE NOCASE) WHERE email IS NOT NULL AND email<>''")
+    c.commit(); c.close()
 
 PROMPT = ("看图只认食物和估份量克数区间，只输出JSON不要解释："
   "{\"name\":\"食物名\",\"grams_min\":0,\"grams_max\":0,\"review\":\"一句点评\"}"
@@ -169,28 +226,141 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         except Exception:
             return self.send_json({"error": "bad json"}, 400)
-        if TOKEN and body.get("relayToken") != TOKEN and \
-           self.headers.get("Authorization") != "Bearer " + TOKEN:
-            return self.send_json({"error": "unauthorized"}, 401)
         device = body.get("deviceId") or "default"
         c = db()
         try:
             p = self.path
+            if p == "/api/v1/admin/reset-password":
+                # Highest-privilege recovery: owner resets any account (by
+                # phone or email) even if the user forgot password AND email.
+                # Guarded solely by ADMIN_TOKEN; unset -> endpoint disabled.
+                admin_token = os.environ.get("ADMIN_TOKEN", "")
+                if not admin_token:
+                    return self.send_json(
+                        {"error": "管理员接口未配置", "code": "ADMIN_NOT_CONFIGURED"}, 501)
+                if not secrets.compare_digest(
+                        self.headers.get("X-Admin-Token", ""), admin_token):
+                    return self.send_json({"error": "unauthorized"}, 401)
+                account = str(body.get("account") or "").strip()
+                if not account or not body.get("newPassword"):
+                    return self.send_json({"error": "account 或 newPassword 不对"}, 400)
+                row = user_by_account(c, account)
+                if not row:
+                    return self.send_json({"error": "账号不存在"}, 404)
+                c.execute("UPDATE users SET pw=?, token=?, reset_code_hash=NULL, "
+                          "reset_expires=NULL WHERE phone=?",
+                          (pw_hash(body["newPassword"]), secrets.token_hex(16),
+                           row["phone"]))
+                c.commit()
+                return self.send_json({"ok": True, "phone": row["phone"],
+                                       "email": row["email"]})
+            if TOKEN and body.get("relayToken") != TOKEN and \
+               self.headers.get("Authorization") != "Bearer " + TOKEN:
+                return self.send_json({"error": "unauthorized"}, 401)
             if p in ("/api/v1/auth/register", "/api/v1/auth/login"):
-                phone = str(body.get("phone","")).strip()
-                pw = hashlib.sha256(str(body.get("password","")).encode()).hexdigest()
-                if len(phone) < 11 or not body.get("password"):
-                    return self.send_json({"error": "手机号或密码不对"}, 400)
-                row = c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
+                account = str(body.get("account") or body.get("phone")
+                              or body.get("email") or "").strip()
+                pw = pw_hash(body.get("password", ""))
+                if not account or not body.get("password"):
+                    return self.send_json({"error": "账号或密码不对"}, 400)
                 if p.endswith("register"):
-                    if row: return self.send_json({"error": "已注册，直接登录"}, 409)
+                    email_raw = str(body.get("email") or "").strip()
+                    email = norm_email(email_raw) if email_raw else None
+                    if email_raw and not email:
+                        return self.send_json({"error": "邮箱格式不对", "code": "EMAIL_INVALID"}, 400)
+                    if "@" in account:
+                        # Registering with an email as the account itself.
+                        acct_email = norm_email(account)
+                        if not acct_email:
+                            return self.send_json({"error": "邮箱格式不对", "code": "EMAIL_INVALID"}, 400)
+                        if email and email != acct_email:
+                            return self.send_json({"error": "账号邮箱和绑定邮箱不一致"}, 400)
+                        email = acct_email; phone = email
+                    else:
+                        phone = account
+                        if len(phone) < 11:
+                            return self.send_json({"error": "手机号或密码不对"}, 400)
+                    if c.execute("SELECT 1 FROM users WHERE phone=?", (phone,)).fetchone():
+                        return self.send_json({"error": "已注册，直接登录"}, 409)
+                    if email and c.execute(
+                            "SELECT 1 FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone():
+                        return self.send_json({"error": "该邮箱已被绑定", "code": "EMAIL_TAKEN"}, 409)
                     token = secrets.token_hex(16)
-                    c.execute("INSERT INTO users(phone,pw,token) VALUES(?,?,?)", (phone, pw, token))
-                    c.commit(); return self.send_json({"ok": True, "token": token, "phone": phone})
+                    c.execute("INSERT INTO users(phone,pw,token,email) VALUES(?,?,?,?)",
+                              (phone, pw, token, email))
+                    c.commit()
+                    return self.send_json({"ok": True, "token": token, "phone": phone,
+                                           "email": email})
+                row = user_by_account(c, account)
                 if not row or row["pw"] != pw:
-                    return self.send_json({"error": "手机号或密码错误"}, 401)
-                return self.send_json({"ok": True, "token": row["token"], "phone": phone,
-                                       "partner": row["partner"]})
+                    return self.send_json({"error": "手机号/邮箱或密码错误"}, 401)
+                return self.send_json({"ok": True, "token": row["token"], "phone": row["phone"],
+                                       "email": row["email"], "partner": row["partner"]})
+            if p in ("/api/v1/auth/bind-email", "/api/v1/profile/bind-email"):
+                row = user_by_account(c, body.get("account") or body.get("phone") or "")
+                if not row: return self.send_json({"error": "账号不存在"}, 404)
+                authed = (body.get("token") and body.get("token") == row["token"]) or \
+                    (body.get("password") and pw_hash(body["password"]) == row["pw"])
+                if not authed:
+                    return self.send_json({"error": "请填当前密码确认绑定"}, 401)
+                email = norm_email(body.get("email"))
+                if not email:
+                    return self.send_json({"error": "邮箱格式不对", "code": "EMAIL_INVALID"}, 400)
+                other = c.execute("SELECT phone FROM users WHERE email=? COLLATE NOCASE",
+                                  (email,)).fetchone()
+                if other and other["phone"] != row["phone"]:
+                    return self.send_json({"error": "该邮箱已被绑定", "code": "EMAIL_TAKEN"}, 409)
+                c.execute("UPDATE users SET email=? WHERE phone=?", (email, row["phone"]))
+                c.commit()
+                return self.send_json({"ok": True, "phone": row["phone"], "email": email})
+            if p in ("/api/v1/auth/forgot-password", "/api/v1/auth/forgot"):
+                if not smtp_configured():
+                    return self.send_json(
+                        {"error": "邮件服务未配置，无法发送验证码",
+                         "code": "SMTP_NOT_CONFIGURED"}, 501)
+                email = norm_email(body.get("email") or body.get("account"))
+                if not email:
+                    return self.send_json({"error": "邮箱格式不对", "code": "EMAIL_INVALID"}, 400)
+                row = c.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE",
+                                (email,)).fetchone()
+                if row:
+                    now = int(time.time())
+                    if row["reset_sent"] and now - row["reset_sent"] < 60:
+                        return self.send_json(
+                            {"error": "验证码刚发过，请 1 分钟后再试",
+                             "code": "RESET_TOO_FREQUENT"}, 429)
+                    code = f"{secrets.randbelow(1000000):06d}"
+                    c.execute("UPDATE users SET reset_code_hash=?, reset_expires=?, "
+                              "reset_sent=? WHERE phone=?",
+                              (pw_hash(code), now + 600, now, row["phone"]))
+                    c.commit()
+                    try:
+                        send_reset_email(email, code)
+                    except Exception as e:
+                        return self.send_json(
+                            {"error": "验证码邮件发送失败：" + str(e),
+                             "code": "SMTP_SEND_FAILED"}, 502)
+                # Same response whether or not the email is registered.
+                return self.send_json({"ok": True, "message": "若该邮箱已绑定，验证码已发送"})
+            if p in ("/api/v1/auth/reset-password", "/api/v1/auth/reset"):
+                email = norm_email(body.get("email") or body.get("account"))
+                code = str(body.get("code") or "").strip()
+                if not email or not code or not body.get("newPassword"):
+                    return self.send_json({"error": "邮箱、验证码或新密码不对"}, 400)
+                row = c.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE",
+                                (email,)).fetchone()
+                if (not row or not row["reset_code_hash"]
+                        or pw_hash(code) != row["reset_code_hash"]
+                        or int(time.time()) > (row["reset_expires"] or 0)):
+                    return self.send_json({"error": "验证码不对或已过期",
+                                           "code": "RESET_CODE_INVALID"}, 401)
+                token = secrets.token_hex(16)
+                c.execute("UPDATE users SET pw=?, token=?, reset_code_hash=NULL, "
+                          "reset_expires=NULL WHERE phone=?",
+                          (pw_hash(body["newPassword"]), token, row["phone"]))
+                c.commit()
+                return self.send_json({"ok": True, "token": token, "phone": row["phone"],
+                                       "email": email})
             if p == "/api/v1/auth/wechat":
                 # Needs user's own WeChat Open Platform app: WECHAT_APPID/SECRET env.
                 appid = os.environ.get("WECHAT_APPID", "")
@@ -212,9 +382,11 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"ok": True, "token": token, "phone": phone})
                 return self.send_json({"ok": True, "token": row["token"], "phone": row["phone"]})
             if p == "/api/v1/space/bind":
-                me, partner = body.get("phone",""), str(body.get("partnerPhone","")).strip()
-                if not c.execute("SELECT 1 FROM users WHERE phone=?", (partner,)).fetchone():
+                me = body.get("phone","")
+                prow = user_by_account(c, body.get("partnerPhone") or body.get("partnerEmail") or "")
+                if not prow:
                     return self.send_json({"error": "对方还没注册，先让她注册"}, 404)
+                partner = prow["phone"]
                 c.execute("UPDATE users SET partner=? WHERE phone=?", (partner, me))
                 c.execute("UPDATE users SET partner=? WHERE phone=?", (me, partner))
                 c.commit(); return self.send_json({"ok": True})
@@ -238,7 +410,7 @@ class H(BaseHTTPRequestHandler):
                           (body.get("nickname"), body.get("avatarBase64"), body.get("phone","")))
                 c.commit(); return self.send_json({"ok": True})
             if p == "/api/v1/profile/get":
-                row = c.execute("SELECT nickname,avatar,partner FROM users WHERE phone=?",
+                row = c.execute("SELECT nickname,avatar,partner,email FROM users WHERE phone=?",
                                 (body.get("phone",""),)).fetchone()
                 if not row: return self.send_json({"error": "not found"}, 404)
                 out = dict(row)
